@@ -37,6 +37,9 @@ pub struct Kit {
     pub name: Option<String>,
     /// spec 内の `displayName`。
     pub display_name: Option<String>,
+    /// spec 内の `schemaVersion`（`"2"` や `"3"`）。v3 の mixin は v3 の
+    /// workload としか組み合わせられず、v1/v2 の kit とも混ぜられない。
+    pub schema_version: Option<String>,
     /// `workload` か `mixin`。`--kit` に渡せるのは mixin だけ。
     pub kind: Option<String>,
     /// `requires.agent`。指定があればそのエージェントとしか組み合わせられない。

@@ -31,10 +31,21 @@ Developer ID 署名・公証は行っていないため、cask の `postflight` 
 
 | 設定 | 既定値 | 用途 |
 | --- | --- | --- |
-| kits ディレクトリ | `~/.sbx/kits` | 直下の「`spec.yml` を持つサブディレクトリ」を kit として列挙する |
+| kits ディレクトリ | `~/.sbx/kits` | 直下の「`spec.yml`（v3 は `<ディレクトリ名>.yaml`）を持つサブディレクトリ」を kit として列挙する。シンボリックリンクも可 |
 | workspace の作成先 | `~/sbx-workspaces` | 作成画面の「〜を作成して使う」が掘る親ディレクトリ |
 | sbx のパス | （自動検出） | 空なら PATH と Homebrew の標準的な場所から探す |
 | ターミナル連携 | 自動 | 端末ボタンの飛び先。下記参照 |
+
+### kit のスキーマ（v1/v2 と v3）
+
+| | v1/v2 | v3 |
+| --- | --- | --- |
+| spec のファイル名 | `spec.yml` / `spec.yaml` / `kit.yml` / `kit.yaml` | `<ディレクトリ名>.yaml`（`spec.yaml` と書くと sbx は v2 として読む） |
+| 載せられるエージェント | 組み込みのエージェント名（`claude` など） | v3 の workload（例: `docker.io/docker/sbx-kit-claude:latest`） |
+
+v3 の mixin と v1/v2 の kit は同じ sandbox で組み合わせられません。作成画面は、v3 の kit を選んだのに
+組み込みのエージェント名を選んでいる場合と、v3 と v1/v2 を混ぜている場合に警告を出します。
+v3 の workload は「kit 参照を直接指定」で入力できます（警告の中のボタンで既定値を入れられます）。
 
 ### kit ごとの host-env
 

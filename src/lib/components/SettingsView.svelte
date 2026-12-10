@@ -105,8 +105,8 @@
       <span class="label">kits ディレクトリ</span>
       <PathInput bind:value={draft.kits_dir} title="kits ディレクトリを選択" />
       <span class="hint">
-        直下のサブディレクトリのうち spec.yml を持つものを kit として扱い、sandbox
-        作成時の選択肢に出します。
+        直下のサブディレクトリのうち spec.yml（v3 は &lt;ディレクトリ名&gt;.yaml）を持つものを
+        kit として扱い、sandbox 作成時の選択肢に出します。シンボリックリンクでも構いません。
       </span>
     </div>
 

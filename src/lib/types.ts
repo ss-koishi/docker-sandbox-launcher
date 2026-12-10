@@ -17,6 +17,8 @@ export type Kit = {
   path: string;
   name: string | null;
   display_name: string | null;
+  /** spec の schemaVersion（"2" や "3"）。 */
+  schema_version: string | null;
   kind: string | null;
   requires_agent: string | null;
   /** kit ディレクトリの host-env が定義している環境変数のキー。 */
@@ -136,6 +138,17 @@ export function kitLabel(kit: Kit): string {
 export function isMixin(kit: Kit): boolean {
   return kit.kind !== 'workload';
 }
+
+/**
+ * v3 の kit か。v3 の mixin は v3 の workload としか組み合わせられず、
+ * v1/v2 の kit とも混ぜられない（組み込みのエージェント名は v3 ではない）。
+ */
+export function isV3(kit: Kit): boolean {
+  return kit.schema_version === '3';
+}
+
+/** v3 の mixin を載せる土台として既定で提案する workload。 */
+export const V3_DEFAULT_WORKLOAD = 'docker.io/docker/sbx-kit-claude:latest';
 
 /**
  * host-env の本文から、実際に効くキーを取り出す。

@@ -83,7 +83,7 @@
     <p class="empty">読み込み中…</p>
   {:else if kits.length === 0}
     <p class="empty">
-      spec.yml を持つサブディレクトリが見つかりません。設定から kits ディレクトリを変更できます。
+      spec.yml（v3 は &lt;ディレクトリ名&gt;.yaml）を持つサブディレクトリが見つかりません。設定から kits ディレクトリを変更できます。
     </p>
   {:else}
     <table class="table">
@@ -111,6 +111,9 @@
             </td>
             <td>
               {#if kit.kind}<span class="chip">{kit.kind}</span>{:else}<span class="muted">—</span
+                >{/if}
+              {#if kit.schema_version}<span class="chip" title="schemaVersion"
+                  >v{kit.schema_version}</span
                 >{/if}
             </td>
             <td class="muted">{kit.requires_agent ?? '—'}</td>

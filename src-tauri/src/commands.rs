@@ -112,16 +112,9 @@ pub async fn list_secrets(app: AppHandle) -> Result<Vec<String>, String> {
     .await
 }
 
-/// kits ディレクトリの外を読み書きしないための関門。解決済みの絶対パスを返す。
+/// kits ディレクトリの外を読み書きしないための関門。判定は [`kits::inside`] を参照。
 fn inside_kits_dir(app: &AppHandle, path: &str) -> Result<std::path::PathBuf, String> {
-    let root = std::fs::canonicalize(settings::load(app).kits_dir)
-        .map_err(|e| format!("kits ディレクトリを解決できませんでした: {e}"))?;
-    let target = std::fs::canonicalize(path)
-        .map_err(|e| format!("{path} を解決できませんでした: {e}"))?;
-    if !target.starts_with(&root) {
-        return Err("kits ディレクトリの外は操作できません".into());
-    }
-    Ok(target)
+    kits::inside(&settings::load(app).kits_dir, path)
 }
 
 /// kit の spec を原文のまま返す（閲覧専用）。設定された kits ディレクトリの外は読まない。

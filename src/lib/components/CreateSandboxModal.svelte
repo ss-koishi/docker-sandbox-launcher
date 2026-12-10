@@ -12,7 +12,9 @@
   import { settings } from '$lib/settings.svelte';
   import {
     isMixin,
+    isV3,
     kitLabel,
+    V3_DEFAULT_WORKLOAD,
     type Kit,
     type LogLine,
     type McpServer,
@@ -69,6 +71,26 @@
       mixins.filter((k) => selected.includes(k.path)).flatMap((k) => k.host_env_keys)
     )
   ]);
+
+  /** 選択中の v3 kit と、それ以外（v1/v2）の kit。 */
+  const chosenV3 = $derived(chosen.filter(isV3));
+  const chosenLegacy = $derived(chosen.filter((k) => !isV3(k)));
+
+  /** v3 と v1/v2 の kit は 1 つの sandbox で混ぜられない。 */
+  const mixedSchemas = $derived(chosenV3.length > 0 && chosenLegacy.length > 0);
+
+  /**
+   * v3 の mixin を組み込みのエージェント名と組み合わせようとしている。
+   * 組み込みの名前は v3 の kit ではないので、sbx 側で
+   * 「no kit in the set defines the sandbox itself」と弾かれる。
+   * kit.shortcuts で v3 の kit を割り当てていれば通るので、警告に留める。
+   */
+  const v3NeedsWorkload = $derived(chosenV3.length > 0 && agentChoice !== CUSTOM);
+
+  function useV3Workload() {
+    agentChoice = CUSTOM;
+    customRef = V3_DEFAULT_WORKLOAD;
+  }
 
   /** 選択中の kit のうち、別のエージェントを要求しているもの。 */
   const conflicts = $derived(
@@ -249,6 +271,7 @@
               />
               <span class="kit-name">{kitLabel(kit)}</span>
               <code class="muted">{kit.id}</code>
+              {#if isV3(kit)}<span class="chip">v3</span>{/if}
               {#if kit.requires_agent}
                 <span class="chip" class:warning={kit.requires_agent !== agent}>
                   requires: {kit.requires_agent}
@@ -269,6 +292,22 @@
       {/if}
       <SecretSetup kits={chosen} {secrets} mcp={mcpServers} />
 
+      {#if mixedSchemas}
+        <span class="hint warning">
+          v3 の kit（{chosenV3.map(kitLabel).join('、')}）と v1/v2 の kit（{chosenLegacy
+            .map(kitLabel)
+            .join('、')}）は同じ sandbox で組み合わせられません。
+        </span>
+      {/if}
+      {#if v3NeedsWorkload}
+        <span class="hint warning">
+          v3 の kit は v3 の workload と組み合わせる必要があり、組み込みのエージェント名
+          （{agentChoice}）には載せられません（kit.shortcuts で v3 の kit を割り当てている場合を除く）。
+          <button type="button" class="link" onclick={useV3Workload} disabled={running}>
+            {V3_DEFAULT_WORKLOAD} を使う
+          </button>
+        </span>
+      {/if}
     {#if conflicts.length > 0}
         <span class="hint warning">
           選択中の kit が別のエージェントを要求しています（{conflicts
