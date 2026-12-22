@@ -83,7 +83,7 @@
     <p class="empty">読み込み中…</p>
   {:else if kits.length === 0}
     <p class="empty">
-      spec.yml（v3 は &lt;ディレクトリ名&gt;.yaml）を持つサブディレクトリが見つかりません。設定から kits ディレクトリを変更できます。
+      &lt;ディレクトリ名&gt;.yaml（v3 の descriptor）を持つサブディレクトリが見つかりません。設定から kits ディレクトリを変更できます。
     </p>
   {:else}
     <table class="table">
@@ -91,7 +91,6 @@
         <tr>
           <th>名前</th>
           <th>種別</th>
-          <th>要求エージェント</th>
           <th>host-env</th>
           <th>前提</th>
           <th></th>
@@ -104,7 +103,7 @@
               <div class="name-main">
                 {kitLabel(kit)}
                 {#if kit.error}
-                  <span class="chip warning">spec 読み取り失敗</span>
+                  <span class="chip warning">使用不可</span>
                 {/if}
               </div>
               <code class="path muted">{kit.path}</code>
@@ -112,11 +111,7 @@
             <td>
               {#if kit.kind}<span class="chip">{kit.kind}</span>{:else}<span class="muted">—</span
                 >{/if}
-              {#if kit.schema_version}<span class="chip" title="schemaVersion"
-                  >v{kit.schema_version}</span
-                >{/if}
             </td>
-            <td class="muted">{kit.requires_agent ?? '—'}</td>
             <td>
               <button
                 type="button"
@@ -191,12 +186,12 @@
           </tr>
           {#if kit.error}
             <tr class="detail">
-              <td colspan="6"><p class="error">{kit.error}</p></td>
+              <td colspan="5"><p class="error">{kit.error}</p></td>
             </tr>
           {/if}
           {#if kit.path in specs}
             <tr class="detail">
-              <td colspan="6"><pre class="spec">{specs[kit.path]}</pre></td>
+              <td colspan="5"><pre class="spec">{specs[kit.path]}</pre></td>
             </tr>
           {/if}
         {/each}

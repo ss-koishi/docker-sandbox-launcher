@@ -4,7 +4,7 @@ export type Sandbox = {
   id: string;
   agent: string;
   status: string;
-  /** 先頭が primary workspace。読み取り専用マウントは `/path:ro` の形。 */
+  /** 先頭が primary workspace。マウント先の指定は `/path:/target`、読み取り専用は末尾の `:ro`。 */
   workspaces: string[];
   created_at: string | null;
   last_used_at: string | null;
@@ -17,13 +17,10 @@ export type Kit = {
   path: string;
   name: string | null;
   display_name: string | null;
-  /** spec の schemaVersion（"2" や "3"）。 */
-  schema_version: string | null;
   kind: string | null;
-  requires_agent: string | null;
   /** kit ディレクトリの host-env が定義している環境変数のキー。 */
   host_env_keys: string[];
-  /** 作成前に `sbx secret set` が要るもの。spec の credentials とサイドカーの #secret: の合併。 */
+  /** 作成前に `sbx secret set` が要るもの。descriptor の credential とサイドカーの #secret: の合併。 */
   required_secrets: string[];
   /** サイドカーの #mcp:。`sbx mcp add` 済みである必要があり、作成時に --static-mcp で渡す。 */
   required_mcp: string[];
@@ -31,9 +28,12 @@ export type Kit = {
   required_files: string[];
   /** required_files のうち実際には無かったもの（Rust 側で判定済み）。 */
   missing_files: string[];
+  /** descriptor の host-mount@N。host はサイドカーの #mount: で、無ければ sbx が場所を決める。 */
+  host_mounts: KitHostMount[];
   /** secret を用意するコマンド（kit ディレクトリの secret-setup）。 */
   secret_setup: string | null;
   spec_file: string | null;
+  /** 読み取りに失敗した、または v3 ではない場合の理由。あれば作成時に選べない。 */
   error: string | null;
 };
 
@@ -64,9 +64,23 @@ export function unmet(kit: Kit, secrets: string[], mcp: McpServer[]): Unmet {
   };
 }
 
+export type KitHostMount = { path: string; host: string | null };
+
+/** `--mount HOST:PATH`。sbx は読み書き可能でしかマウントしない。 */
+export type HostMountArg = { host: string; path: string };
+
+/** 選んだ kit の host-mount のうち、ホスト側を指定してあるもの。 */
+export function hostMountArgs(kits: Kit[]): HostMountArg[] {
+  return kits.flatMap((k) =>
+    k.host_mounts.flatMap((m) => (m.host ? [{ host: m.host, path: m.path }] : []))
+  );
+}
+
 export type WorkspaceMount = {
   path: string;
   readonly: boolean;
+  /** sandbox 内のマウント先。空ならホストと同じパス。追加の workspace だけに付けられる。 */
+  target?: string;
 };
 
 export type CreateRequest = {
@@ -78,6 +92,8 @@ export type CreateRequest = {
   kits: string[];
   /** `--static-mcp` に渡す、登録済み MCP サーバー名。 */
   static_mcp: string[];
+  /** `--mount` に渡す、kit の host-mount のホスト側。 */
+  mounts: HostMountArg[];
 };
 
 /**
@@ -134,21 +150,13 @@ export function kitLabel(kit: Kit): string {
   return kit.display_name ?? kit.name ?? kit.id;
 }
 
-/** `--kit` に渡せるのは mixin だけ。kind 未記載のものは判断できないので許可する。 */
-export function isMixin(kit: Kit): boolean {
-  return kit.kind !== 'workload';
-}
-
 /**
- * v3 の kit か。v3 の mixin は v3 の workload としか組み合わせられず、
- * v1/v2 の kit とも混ぜられない（組み込みのエージェント名は v3 ではない）。
+ * `--kit` に渡せる mixin か。エージェント本体（workload / sandbox）は渡せない。
+ * 読めなかった kit や v3 でない kit も選ばせない。
  */
-export function isV3(kit: Kit): boolean {
-  return kit.schema_version === '3';
+export function isMixin(kit: Kit): boolean {
+  return kit.error === null && kit.kind !== 'workload' && kit.kind !== 'sandbox';
 }
-
-/** v3 の mixin を載せる土台として既定で提案する workload。 */
-export const V3_DEFAULT_WORKLOAD = 'docker.io/docker/sbx-kit-claude:latest';
 
 /**
  * host-env の本文から、実際に効くキーを取り出す。

@@ -2,7 +2,6 @@
 //!
 //! どれも「設定を読む → sbx を呼ぶ」の 2 ステップしかない薄い層にしてある。
 
-use serde::Deserialize;
 use tauri::AppHandle;
 use tauri::ipc::Channel;
 
@@ -70,25 +69,42 @@ pub async fn list_sandboxes(app: AppHandle) -> Result<Vec<Sandbox>, String> {
     blocking(move || sbx(&app)?.json::<Vec<Sandbox>>(&["ls"])).await
 }
 
-/// `sbx settings` の `kit.shortcuts.<agent>` キーから、選択できるエージェント名を得る。
-/// ビルトインの一覧が CLI 側で増減しても追随する。
+/// 選択できるエージェント名。判定は [`crate::model::parse_agents`] を参照。
 #[tauri::command]
 pub async fn list_agents(app: AppHandle) -> Result<Vec<String>, String> {
-    #[derive(Deserialize)]
-    struct Setting {
-        key: String,
-    }
-
     blocking(move || {
-        let entries: Vec<Setting> = sbx(&app)?.json(&["settings", "ls"])?;
-        let mut agents: Vec<String> = entries
+        let value: serde_json::Value = sbx(&app)?.json(&["settings", "ls"])?;
+        crate::model::parse_agents(&value)
+    })
+    .await
+}
+
+/// binding を作るため、ターミナルで `sbx create <agent>` を対話的に実行する。
+/// 一時 sandbox はスクリプトの最後で消す。使った連携先の名前を返す。
+#[tauri::command]
+pub async fn open_binding_setup(app: AppHandle, agent: String) -> Result<String, String> {
+    blocking(move || {
+        let agent = crate::model::validate_agent_name(agent.trim())?.to_string();
+        let config = settings::load(&app);
+        let sbx = Sbx::from_settings(&config)?;
+        let name = crate::model::binding_setup_sandbox(&agent);
+
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            crate::model::BINDING_SETUP_SCRIPT.into(),
+            "sh".into(),
+            sbx.program().display().to_string(),
+            name.clone(),
+            agent,
+        ];
+        let env: Vec<String> = sbx
+            .env()
             .iter()
-            .filter_map(|s| s.key.strip_prefix("kit.shortcuts."))
-            .map(|s| s.to_string())
+            .map(|(k, v)| format!("{k}={v}"))
             .collect();
-        agents.sort();
-        agents.dedup();
-        Ok(agents)
+
+        terminal::open(&config, &name, None, &argv, &env)
     })
     .await
 }

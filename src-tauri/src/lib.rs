@@ -17,6 +17,7 @@ pub fn run() {
             commands::detect_sbx,
             commands::list_sandboxes,
             commands::list_agents,
+            commands::open_binding_setup,
             commands::list_kits,
             commands::list_secrets,
             commands::list_mcp_servers,

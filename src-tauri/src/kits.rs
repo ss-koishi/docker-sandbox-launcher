@@ -1,36 +1,38 @@
 //! kits ディレクトリの走査。
 //!
-//! 「kit = spec ファイルを 1 つ持つサブディレクトリ」として扱う。spec の中身は
-//! スキーマのバージョンごとに形が違うので、構造体に落とさず必要なキーだけ拾う。
+//! 「kit = v3 の descriptor を 1 つ持つサブディレクトリ」として扱う。descriptor は
+//! `<ディレクトリ名>.yaml` が基本で、sbx v0.51 からは `spec.yaml` も v3 として読まれる。
+//! 中身は構造体に落とさず、必要なキーだけ拾う。
 //!
-//! spec のファイル名もスキーマで違う。v1/v2 は `spec.yml` 系の固定名だが、
-//! v3 は「ディレクトリ名と同じ stem の `<name>.yaml`」で、`spec.yaml` と書くと
-//! sbx は v2 として読む（v3 の `buildArg` などが未知のキーとして弾かれる）。
+//! v1/v2 の kit は sbx v0.57 で非推奨になり、v3 とも組み合わせられないので扱わない。
+//! `spec.yml` などで見つかった v1/v2 は、選べないよう error を付けて一覧に出す
+//! （黙って消すと「なぜ出てこないのか」が分からないため）。
 
 use std::path::Path;
 
-use crate::model::Kit;
+use crate::model::{Kit, KitHostMount};
 
-/// v1/v2 の spec ファイル名。この順で探す。
-const SPEC_FILES: &[&str] = &["spec.yml", "spec.yaml", "kit.yml", "kit.yaml"];
-
-/// v3 の descriptor の拡張子。`<ディレクトリ名>.<ext>` を探す。
-const V3_DESCRIPTOR_EXTS: &[&str] = &["yaml", "yml"];
+/// このアプリが扱う kit のスキーマ。
+const SCHEMA_VERSION: &str = "3";
 
 /// v3 の capability で、sbx secret を要求するもの。
 const CREDENTIAL_CAPABILITY: &str = "com.docker.sandbox/credential@";
 
+/// v3 の capability で、sandbox 内のパスにホストのディレクトリを共有するもの。
+/// kit が決められるのは sandbox 内のパスだけで、ホスト側は sbx が決めるか、
+/// 作成時の `--mount HOST:PATH` で差し替える。
+const HOST_MOUNT_CAPABILITY: &str = "com.docker.sandbox/host-mount@";
+
 /// kit ディレクトリに置く、ホスト側 sbx へ渡す環境変数のファイル。
 ///
-/// spec.yml には書けない（未知のキーは `sbx kit validate` が弾く）ので、
+/// descriptor には書けない（未知のキーは `sbx kit validate` が弾く）ので、
 /// このアプリ独自のサイドカーとして扱う。sbx はこのファイルを見ない。
 pub const HOST_ENV_FILE: &str = "host-env";
 
 /// kit を使う前にホストで済ませておく手順を書いておくファイル。
 ///
 /// `sbx secret set` の引数は環境ごとに違い（どのサービスアカウントを
-/// impersonate するか等）、MCP サーバーの登録は spec.yml に書く口が無い
-/// (`field mcp not found in type spec.specFileV2`)。host-env と同じく
+/// impersonate するか等）、MCP サーバーの登録は descriptor に書く口が無い。host-env と同じく
 /// このアプリ独自のサイドカーとして扱う。sbx はこのファイルを見ない。
 ///
 /// 先頭にディレクティブを書くと、アプリが用意済みかを確認する。
@@ -40,12 +42,14 @@ pub const HOST_ENV_FILE: &str = "host-env";
 /// #secret: mcp:datadog:pat   → sbx secret ls と突き合わせる
 /// #mcp: datadog              → sbx mcp ls と突き合わせ、作成時に --static-mcp で渡す
 /// #file: ~/.config/...       → ホストにそのファイルがあるかを見る
+/// #mount: ~/dir:/home/agent/x → host-mount@1 のパスに、作成時の --mount でこのディレクトリを渡す
 /// ```
 pub const SECRET_SETUP_FILE: &str = "secret-setup";
 
 const SECRET_DIRECTIVE: &str = "#secret:";
 const MCP_DIRECTIVE: &str = "#mcp:";
 const FILE_DIRECTIVE: &str = "#file:";
+const MOUNT_DIRECTIVE: &str = "#mount:";
 
 /// サイドカーを読み取った結果。
 #[derive(Default)]
@@ -53,6 +57,8 @@ struct Setup {
     secrets: Vec<String>,
     mcp: Vec<String>,
     files: Vec<String>,
+    /// `#mount:` の (sandbox 内のパス, ホストのディレクトリ)。
+    mounts: Vec<(String, String)>,
     /// ディレクティブを除いた、画面に出すコマンド。
     command: String,
 }
@@ -70,6 +76,14 @@ fn parse_setup(text: &str) -> Setup {
             push_name(&mut setup.mcp, rest);
         } else if let Some(rest) = trimmed.strip_prefix(FILE_DIRECTIVE) {
             push_name(&mut setup.files, &expand_home(rest.trim()));
+        } else if let Some(rest) = trimmed.strip_prefix(MOUNT_DIRECTIVE) {
+            // HOST:PATH。ホスト側に `:` は来ない前提（sbx の --mount と同じ）。
+            if let Some((host, path)) = rest.trim().split_once(':') {
+                let (host, path) = (expand_home(host.trim()), path.trim().to_string());
+                if !host.is_empty() && !path.is_empty() && !setup.mounts.iter().any(|(p, _)| *p == path) {
+                    setup.mounts.push((path, host));
+                }
+            }
         } else {
             lines.push(line);
         }
@@ -161,18 +175,19 @@ pub fn scan(dir: &str) -> Result<Vec<Kit>, String> {
     Ok(kits)
 }
 
-/// kit ディレクトリの spec ファイルを探す。v1/v2 の固定名を優先し、
-/// 無ければ v3 の `<ディレクトリ名>.yaml` を見る。
+/// kit ディレクトリの descriptor を探す。`<ディレクトリ名>.yaml` を優先し、
+/// 無ければ `spec.yaml` を見る。`spec.yml` も探すのは、残っている v1/v2 の kit を
+/// 「v3 ではない」と知らせるため。
 fn find_spec_file(path: &Path, id: &str) -> Option<std::path::PathBuf> {
-    SPEC_FILES
-        .iter()
-        .map(|name| path.join(name))
-        .chain(
-            V3_DESCRIPTOR_EXTS
-                .iter()
-                .map(|ext| path.join(format!("{id}.{ext}"))),
-        )
-        .find(|p| p.is_file())
+    [
+        format!("{id}.yaml"),
+        format!("{id}.yml"),
+        "spec.yaml".to_string(),
+        "spec.yml".to_string(),
+    ]
+    .iter()
+    .map(|name| path.join(name))
+    .find(|p| p.is_file())
 }
 
 /// spec ファイルを持たないディレクトリは kit ではないので `None` を返す。
@@ -199,14 +214,13 @@ fn read_kit(path: &Path) -> Option<Kit> {
         path: dir,
         name: None,
         display_name: None,
-        schema_version: None,
         kind: None,
-        requires_agent: None,
-        // spec の credentials は下で足す。ここはサイドカー由来の分。
+        // descriptor の credential は下で足す。ここはサイドカー由来の分。
         required_secrets: setup.secrets,
         required_mcp: setup.mcp,
         required_files: setup.files,
         missing_files,
+        host_mounts: Vec::new(),
         secret_setup: Some(setup.command).filter(|c| !c.is_empty()),
         spec_file: Some(spec_file.display().to_string()),
         error: None,
@@ -219,17 +233,25 @@ fn read_kit(path: &Path) -> Option<Kit> {
         Ok(spec) => {
             kit.name = string_at(&spec, &["name"]);
             kit.display_name = string_at(&spec, &["displayName"]);
-            // `schemaVersion: 2` と引用符なしで書かれることもある。
-            kit.schema_version = scalar_at(&spec, &["schemaVersion"]);
             kit.kind = string_at(&spec, &["kind"]);
-            // v2 は `requires: {agent: ...}`、v3 は `requires: [...]` のことがある。
-            kit.requires_agent = string_at(&spec, &["requires", "agent"]);
-            // v2 はトップレベルの credentials、v3 は capabilities の credential@N。
-            let services = sequence_field(&spec, "credentials", "service")
-                .into_iter()
-                .chain(credential_capabilities(&spec));
-            for service in services {
+            for service in capability_configs(&spec, CREDENTIAL_CAPABILITY, "service") {
                 push_name(&mut kit.required_secrets, &service);
+            }
+            // ホスト側を差し替えられるのは、kit が宣言したパスだけ。
+            for path in capability_configs(&spec, HOST_MOUNT_CAPABILITY, "path") {
+                if kit.host_mounts.iter().any(|m| m.path == path) {
+                    continue;
+                }
+                let host = setup.mounts.iter().find(|(p, _)| *p == path).map(|(_, h)| h.clone());
+                kit.host_mounts.push(KitHostMount { path, host });
+            }
+            // `schemaVersion: 2` と引用符なしで書かれることもある。
+            let schema = scalar_at(&spec, &["schemaVersion"]);
+            if schema.as_deref() != Some(SCHEMA_VERSION) {
+                kit.error = Some(format!(
+                    "v3 の kit ではありません（schemaVersion: {}）。v1/v2 は sbx で非推奨のため使えません",
+                    schema.as_deref().unwrap_or("なし")
+                ));
             }
         }
         Err(e) => kit.error = Some(format!("spec を読めませんでした: {e}")),
@@ -238,49 +260,25 @@ fn read_kit(path: &Path) -> Option<Kit> {
     Some(kit)
 }
 
-/// `key` のシーケンスを辿り、各要素の `field` を集める。形が違えば空。
-///
-/// ```yaml
-/// credentials:
-///   - service: gcp      # ← field = "service" なら ["gcp"]
-/// ```
-fn sequence_field(value: &serde_yaml::Value, key: &str, field: &str) -> Vec<String> {
-    let Some(items) = value
-        .as_mapping()
-        .and_then(|m| m.get(serde_yaml::Value::from(key)))
-        .and_then(serde_yaml::Value::as_sequence)
-    else {
-        return Vec::new();
-    };
-
-    let mut found: Vec<String> = items
-        .iter()
-        .filter_map(|item| string_at(item, &[field]))
-        .collect();
-    found.dedup();
-    found
-}
-
-/// v3 の `capabilities` から credential@N の `config.service` を集める。
+/// `capabilities` から、`type` が `prefix` で始まるものの `config.<key>` を集める。
 ///
 /// ```yaml
 /// capabilities:
 ///   - type: com.docker.sandbox/credential@1
-///     config: {service: github}        # ← "github"
+///     config: {service: github}        # ← (credential@, "service") で "github"
 ///   - group:                           # グループの中も見る
 ///       capabilities: [...]
 /// ```
-fn credential_capabilities(spec: &serde_yaml::Value) -> Vec<String> {
-    fn walk(items: &serde_yaml::Value, found: &mut Vec<String>) {
+fn capability_configs(spec: &serde_yaml::Value, prefix: &str, key: &str) -> Vec<String> {
+    fn walk(items: &serde_yaml::Value, prefix: &str, key: &str, found: &mut Vec<String>) {
         let Some(items) = items.as_sequence() else {
             return;
         };
         for item in items {
-            let is_credential =
-                string_at(item, &["type"]).is_some_and(|t| t.starts_with(CREDENTIAL_CAPABILITY));
-            if is_credential {
-                if let Some(service) = string_at(item, &["config", "service"]) {
-                    found.push(service);
+            let matches = string_at(item, &["type"]).is_some_and(|t| t.starts_with(prefix));
+            if matches {
+                if let Some(value) = string_at(item, &["config", key]) {
+                    found.push(value);
                 }
             }
             if let Some(group) = item
@@ -289,7 +287,7 @@ fn credential_capabilities(spec: &serde_yaml::Value) -> Vec<String> {
                 .and_then(|g| g.as_mapping())
                 .and_then(|g| g.get(serde_yaml::Value::from("capabilities")))
             {
-                walk(group, found);
+                walk(group, prefix, key, found);
             }
         }
     }
@@ -299,7 +297,7 @@ fn credential_capabilities(spec: &serde_yaml::Value) -> Vec<String> {
         .as_mapping()
         .and_then(|m| m.get(serde_yaml::Value::from("capabilities")))
     {
-        walk(items, &mut found);
+        walk(items, prefix, key, &mut found);
     }
     found
 }
@@ -358,19 +356,23 @@ mod tests {
             Self(path)
         }
 
-        fn kit(&self, name: &str, spec: Option<&str>) {
-            let dir = self.0.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            if let Some(spec) = spec {
-                std::fs::write(dir.join("spec.yml"), spec).unwrap();
-            }
+        /// `<name>/<name>.yaml` に descriptor を置く。`schemaVersion` が無ければ v3 にする。
+        /// `None` なら descriptor の無いただのディレクトリを作る。
+        fn kit(&self, name: &str, descriptor: Option<&str>) {
+            self.kit_file(name, &format!("{name}.yaml"), descriptor);
         }
 
-        /// v3 の descriptor（`<name>/<name>.yaml`）を置く。
-        fn kit_v3(&self, name: &str, descriptor: &str) {
+        fn kit_file(&self, name: &str, file: &str, descriptor: Option<&str>) {
             let dir = self.0.join(name);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{name}.yaml")), descriptor).unwrap();
+            if let Some(text) = descriptor {
+                let text = if text.contains("schemaVersion") {
+                    text.to_string()
+                } else {
+                    format!("schemaVersion: \"3\"\n{text}")
+                };
+                std::fs::write(dir.join(file), text).unwrap();
+            }
         }
 
         fn with_host_env(&self, name: &str, text: &str) {
@@ -389,42 +391,63 @@ mod tests {
     }
 
     #[test]
-    fn spec_のあるディレクトリだけを_kit_として返す() {
+    fn descriptor_のあるディレクトリだけを_kit_として返す() {
         let tmp = TempDir::new("scan");
-        tmp.kit(
-            "aws",
-            Some("schemaVersion: \"2\"\nkind: mixin\nname: aws-cli\ndisplayName: AWS CLI\n"),
-        );
-        // spec を持たないので kit ではない。
+        tmp.kit("aws", Some("kind: mixin\ndisplayName: AWS CLI\n"));
+        // descriptor を持たないので kit ではない。
         tmp.kit("files", None);
         // ドット始まりは無視する。
-        tmp.kit(".hidden", Some("kind: mixin\nname: hidden\n"));
+        tmp.kit(".hidden", Some("kind: mixin\n"));
+        // stem がディレクトリ名と違う yaml は descriptor ではない。
+        tmp.kit_file("other", "something.yaml", Some("kind: mixin\n"));
 
         let kits = scan(&tmp.0.display().to_string()).unwrap();
 
         assert_eq!(kits.len(), 1);
         assert_eq!(kits[0].id, "aws");
         assert_eq!(kits[0].kind.as_deref(), Some("mixin"));
-        assert_eq!(kits[0].display_name.as_deref(), Some("AWS CLI"));
         assert_eq!(kits[0].label(), "AWS CLI");
+        assert!(kits[0]
+            .spec_file
+            .as_deref()
+            .unwrap()
+            .ends_with("aws/aws.yaml"));
         assert!(kits[0].error.is_none());
     }
 
     #[test]
-    fn requires_が_v3_のリスト形式でも壊れない() {
-        let tmp = TempDir::new("requires");
-        tmp.kit("v2", Some("kind: mixin\nname: v2\nrequires:\n  agent: claude-vertex\n"));
-        tmp.kit("v3", Some("kind: mixin\nname: v3\nrequires: [gojq]\n"));
+    fn spec_yaml_も_v3_の_descriptor_として読む() {
+        let tmp = TempDir::new("spec-yaml");
+        tmp.kit_file("a", "spec.yaml", Some("kind: mixin\n"));
+        // 両方あれば <ディレクトリ名>.yaml を使う。
+        tmp.kit_file("b", "spec.yaml", Some("kind: mixin\ndisplayName: spec\n"));
+        tmp.kit("b", Some("kind: mixin\ndisplayName: named\n"));
 
         let kits = scan(&tmp.0.display().to_string()).unwrap();
         let by_id = |id: &str| kits.iter().find(|k| k.id == id).unwrap().clone();
 
-        assert_eq!(by_id("v2").requires_agent.as_deref(), Some("claude-vertex"));
-        assert_eq!(by_id("v3").requires_agent, None);
+        assert!(by_id("a").error.is_none());
+        assert_eq!(by_id("b").label(), "named");
     }
 
     #[test]
-    fn 壊れた_spec_は_error_を付けて返す() {
+    fn v3_でない_kit_は_error_を付けて返す() {
+        let tmp = TempDir::new("legacy");
+        tmp.kit_file("v2", "spec.yml", Some("schemaVersion: 2\nkind: mixin\nname: v2\n"));
+        tmp.kit_file("none", "spec.yaml", Some("schemaVersion: \"\"\nkind: mixin\n"));
+
+        let kits = scan(&tmp.0.display().to_string()).unwrap();
+        let by_id = |id: &str| kits.iter().find(|k| k.id == id).unwrap().clone();
+
+        // 引用符なしの数値でも読み、理由に含める。
+        assert!(by_id("v2").error.unwrap().contains("schemaVersion: 2"));
+        assert!(by_id("none").error.is_some());
+        // 名前は読めるので一覧には出せる。
+        assert_eq!(by_id("v2").label(), "v2");
+    }
+
+    #[test]
+    fn 壊れた_descriptor_は_error_を付けて返す() {
         let tmp = TempDir::new("broken");
         tmp.kit("bad", Some("kind: mixin\n  name: [unbalanced\n"));
 
@@ -439,13 +462,13 @@ mod tests {
     #[test]
     fn host_env_を読んで一覧にキーを出す() {
         let tmp = TempDir::new("hostenv");
-        tmp.kit("vertex", Some("kind: mixin\nname: vertex\n"));
+        tmp.kit("vertex", Some("kind: mixin\n"));
         tmp.with_host_env(
             "vertex",
             "# claude-vertex がホスト側で要求する\nANTHROPIC_VERTEX_PROJECT_ID=p1\nCLOUD_ML_REGION=global\n",
         );
         // host-env を持たない kit は空のまま。
-        tmp.kit("plain", Some("kind: mixin\nname: plain\n"));
+        tmp.kit("plain", Some("kind: mixin\n"));
 
         let kits = scan(&tmp.0.display().to_string()).unwrap();
         let by_id = |id: &str| kits.iter().find(|k| k.id == id).unwrap().clone();
@@ -460,8 +483,8 @@ mod tests {
     #[test]
     fn 複数の_kit_の_host_env_を畳み込む() {
         let tmp = TempDir::new("merge");
-        tmp.kit("a", Some("kind: mixin\nname: a\n"));
-        tmp.kit("b", Some("kind: mixin\nname: b\n"));
+        tmp.kit("a", Some("kind: mixin\n"));
+        tmp.kit("b", Some("kind: mixin\n"));
         tmp.with_host_env("a", "SHARED=from-a\nONLY_A=1\n");
         tmp.with_host_env("b", "SHARED=from-b\n");
 
@@ -478,20 +501,22 @@ mod tests {
     }
 
     #[test]
-    fn credentials_から必要な_secret_を拾う() {
+    fn credential_capability_から必要な_secret_を拾う() {
         let tmp = TempDir::new("secrets");
         tmp.kit(
-            "gcp",
+            "aws-readonly",
             Some(
-                "kind: mixin\nname: gcp\ncredentials:\n  \
-                 - service: gcp\n    required: true\n    apiKey:\n      name: SBX_GCP_TOKEN\n  \
-                 - service: datadog-pat\n    required: true\n",
+                "displayName: AWS read-only\nkind: mixin\nrequires: [\"node >= 20\"]\ncapabilities:\n  \
+                 - type: com.docker.sandbox/network-policy@1\n    config: {runtime: {allow: [\"**.amazonaws.com:443\"]}}\n  \
+                 - type: com.docker.sandbox/credential@1\n    config: {service: github, phase: runtime}\n  \
+                 - group:\n      capabilities:\n        \
+                 - type: com.docker.sandbox/credential@1\n          config: {service: gcp}\n",
             ),
         );
-        // credentials を持たない kit は空のまま。
-        tmp.kit("plain", Some("kind: mixin\nname: plain\n"));
+        // credential を持たない kit は空のまま。
+        tmp.kit("plain", Some("kind: mixin\n"));
         std::fs::write(
-            tmp.0.join("gcp").join(SECRET_SETUP_FILE),
+            tmp.0.join("aws-readonly").join(SECRET_SETUP_FILE),
             "sbx secret set gcp --command \"...\" --refresh 45m\n",
         )
         .unwrap();
@@ -499,16 +524,53 @@ mod tests {
         let kits = scan(&tmp.0.display().to_string()).unwrap();
         let by_id = |id: &str| kits.iter().find(|k| k.id == id).unwrap().clone();
 
-        assert_eq!(by_id("gcp").required_secrets, vec!["gcp", "datadog-pat"]);
-        assert!(by_id("gcp").secret_setup.unwrap().contains("--refresh 45m"));
+        let kit = by_id("aws-readonly");
+        assert_eq!(kit.required_secrets, vec!["github", "gcp"]);
+        assert!(kit.secret_setup.unwrap().contains("--refresh 45m"));
         assert!(by_id("plain").required_secrets.is_empty());
         assert_eq!(by_id("plain").secret_setup, None);
     }
 
     #[test]
+    fn host_mount_のパスに_mount_ディレクティブのホストを対応づける() {
+        let tmp = TempDir::new("host-mount");
+        tmp.kit(
+            "aws-readonly",
+            Some(
+                "kind: mixin\ncapabilities:\n  \
+                 - type: com.docker.sandbox/host-mount@1\n    config: {path: /home/agent/.sbx-aws, mode: \"0700\"}\n  \
+                 - group:\n      capabilities:\n        \
+                 - type: com.docker.sandbox/host-mount@1\n          config: {path: /home/agent/.cache}\n",
+            ),
+        );
+        std::fs::write(
+            tmp.0.join("aws-readonly").join(SECRET_SETUP_FILE),
+            "#mount: ~/.local/state/sbx-aws-hub:/home/agent/.sbx-aws\n\
+             #mount: /elsewhere:/home/agent/undeclared\n\
+             sbx-aws-hub-refresh\n",
+        )
+        .unwrap();
+
+        let kits = scan(&tmp.0.display().to_string()).unwrap();
+        let kit = &kits[0];
+        let home = crate::model::home_dir();
+
+        assert_eq!(kit.host_mounts.len(), 2);
+        assert_eq!(kit.host_mounts[0].path, "/home/agent/.sbx-aws");
+        assert_eq!(
+            kit.host_mounts[0].host.as_deref(),
+            Some(format!("{home}/.local/state/sbx-aws-hub").as_str())
+        );
+        // #mount: が無いパスは sbx に任せる。宣言されていないパスへの #mount: は使わない。
+        assert_eq!(kit.host_mounts[1].path, "/home/agent/.cache");
+        assert_eq!(kit.host_mounts[1].host, None);
+        assert_eq!(kit.secret_setup.as_deref(), Some("sbx-aws-hub-refresh"));
+    }
+
+    #[test]
     fn サイドカーのディレクティブを読み分ける() {
         let tmp = TempDir::new("directives");
-        tmp.kit("datadog", Some("kind: mixin\nname: datadog\n"));
+        tmp.kit("datadog", Some("kind: mixin\n"));
         std::fs::write(
             tmp.0.join("datadog").join(SECRET_SETUP_FILE),
             "# 説明のコメントは残す\n\
@@ -536,9 +598,9 @@ mod tests {
     #[test]
     fn file_ディレクティブで存在を確認する() {
         let tmp = TempDir::new("files");
-        tmp.kit("vertex", Some("kind: mixin\nname: vertex\n"));
-        // 自分自身の spec.yml は必ずあるので、あるケースの題材に使う。
-        let present = tmp.0.join("vertex").join("spec.yml").display().to_string();
+        tmp.kit("vertex", Some("kind: mixin\n"));
+        // 自分自身の descriptor は必ずあるので、あるケースの題材に使う。
+        let present = tmp.0.join("vertex").join("vertex.yaml").display().to_string();
         std::fs::write(
             tmp.0.join("vertex").join(SECRET_SETUP_FILE),
             format!("#file: {present}\n#file: /no/such/adc.json\ngcloud auth application-default login\n"),
@@ -563,11 +625,14 @@ mod tests {
     }
 
     #[test]
-    fn spec_とサイドカーの_secret_は合併して重複しない() {
+    fn descriptor_とサイドカーの_secret_は合併して重複しない() {
         let tmp = TempDir::new("union");
         tmp.kit(
             "both",
-            Some("kind: mixin\nname: both\ncredentials:\n  - service: gcp\n"),
+            Some(
+                "kind: mixin\ncapabilities:\n  \
+                 - type: com.docker.sandbox/credential@1\n    config: {service: gcp}\n",
+            ),
         );
         std::fs::write(
             tmp.0.join("both").join(SECRET_SETUP_FILE),
@@ -580,83 +645,28 @@ mod tests {
     }
 
     #[test]
-    fn credentials_の形が違っても落ちない() {
-        let tmp = TempDir::new("badcreds");
+    fn capabilities_の形が違っても落ちない() {
+        let tmp = TempDir::new("badcaps");
         // シーケンスではなくマッピング。
-        tmp.kit("a", Some("kind: mixin\nname: a\ncredentials:\n  service: gcp\n"));
-        // service キーが無い要素。
-        tmp.kit("b", Some("kind: mixin\nname: b\ncredentials:\n  - required: true\n"));
+        tmp.kit(
+            "a",
+            Some("kind: mixin\ncapabilities:\n  type: com.docker.sandbox/credential@1\n"),
+        );
+        // config.service が無い credential。
+        tmp.kit(
+            "b",
+            Some("kind: mixin\ncapabilities:\n  - type: com.docker.sandbox/credential@1\n"),
+        );
 
         let kits = scan(&tmp.0.display().to_string()).unwrap();
         assert!(kits.iter().all(|k| k.required_secrets.is_empty()));
     }
 
     #[test]
-    fn v3_の_name_yaml_を_kit_として読む() {
-        let tmp = TempDir::new("v3");
-        tmp.kit_v3(
-            "aws-readonly",
-            "# syntax=docker/sandbox-kit:3\nschemaVersion: \"3\"\ndisplayName: AWS read-only\n\
-             kind: mixin\nrequires: [\"node >= 20\"]\ncapabilities:\n  \
-             - type: com.docker.sandbox/network-policy@1\n    config: {runtime: {allow: [\"**.amazonaws.com:443\"]}}\n  \
-             - type: com.docker.sandbox/credential@1\n    config: {service: github, phase: runtime}\n  \
-             - group:\n      capabilities:\n        \
-             - type: com.docker.sandbox/credential@1\n          config: {service: gcp}\n",
-        );
-        // stem がディレクトリ名と違う yaml は descriptor ではない。
-        tmp.kit_v3("other", "schemaVersion: \"3\"\nkind: mixin\n");
-        std::fs::rename(
-            tmp.0.join("other").join("other.yaml"),
-            tmp.0.join("other").join("something.yaml"),
-        )
-        .unwrap();
-
-        let kits = scan(&tmp.0.display().to_string()).unwrap();
-
-        assert_eq!(kits.len(), 1);
-        let kit = &kits[0];
-        assert_eq!(kit.id, "aws-readonly");
-        assert_eq!(kit.schema_version.as_deref(), Some("3"));
-        assert_eq!(kit.kind.as_deref(), Some("mixin"));
-        // v3 は name を持たないので displayName で表示する。
-        assert_eq!(kit.name, None);
-        assert_eq!(kit.label(), "AWS read-only");
-        assert_eq!(kit.requires_agent, None);
-        assert_eq!(kit.required_secrets, vec!["github", "gcp"]);
-        assert!(kit
-            .spec_file
-            .as_deref()
-            .unwrap()
-            .ends_with("aws-readonly/aws-readonly.yaml"));
-        assert!(kit.error.is_none());
-    }
-
-    #[test]
-    fn spec_yml_と_v3_descriptor_が両方あれば_spec_yml_を使う() {
-        let tmp = TempDir::new("both-specs");
-        tmp.kit("dual", Some("schemaVersion: 2\nkind: mixin\nname: dual\n"));
-        std::fs::write(
-            tmp.0.join("dual").join("dual.yaml"),
-            "schemaVersion: \"3\"\n",
-        )
-        .unwrap();
-
-        let kits = scan(&tmp.0.display().to_string()).unwrap();
-
-        assert!(kits[0]
-            .spec_file
-            .as_deref()
-            .unwrap()
-            .ends_with("dual/spec.yml"));
-        // 引用符なしの数値でも文字列として拾う。
-        assert_eq!(kits[0].schema_version.as_deref(), Some("2"));
-    }
-
-    #[test]
     fn シンボリックリンクの_kit_も列挙する() {
         let tmp = TempDir::new("symlink");
         let real = TempDir::new("symlink-real");
-        real.kit_v3("linked", "schemaVersion: \"3\"\nkind: mixin\n");
+        real.kit("linked", Some("kind: mixin\n"));
         std::os::unix::fs::symlink(real.0.join("linked"), tmp.0.join("linked")).unwrap();
 
         let kits = scan(&tmp.0.display().to_string()).unwrap();
@@ -670,7 +680,7 @@ mod tests {
     fn inside_はシンボリックリンク先の_kit_も通す() {
         let tmp = TempDir::new("inside");
         let real = TempDir::new("inside-real");
-        real.kit_v3("linked", "schemaVersion: \"3\"\nkind: mixin\n");
+        real.kit("linked", Some("kind: mixin\n"));
         std::os::unix::fs::symlink(real.0.join("linked"), tmp.0.join("linked")).unwrap();
         let root = tmp.0.display().to_string();
         let spec = format!("{root}/linked/linked.yaml");
@@ -684,15 +694,15 @@ mod tests {
     #[test]
     fn inside_は外と_ドットドット_と相対パスを弾く() {
         let tmp = TempDir::new("outside");
-        tmp.kit("a", Some("kind: mixin\nname: a\n"));
+        tmp.kit("a", Some("kind: mixin\n"));
         let root = tmp.0.display().to_string();
 
         assert!(inside(&root, "/etc/hosts").is_err());
         assert!(inside(&root, &format!("{root}/a/../../etc/hosts")).is_err());
-        assert!(inside(&root, "a/spec.yml").is_err());
+        assert!(inside(&root, "a/a.yaml").is_err());
         // kits ディレクトリそのものは対象外。
         assert!(inside(&root, &root).is_err());
-        assert!(inside(&root, &format!("{root}/a/spec.yml")).is_ok());
+        assert!(inside(&root, &format!("{root}/a/a.yaml")).is_ok());
         // 無いファイルはエラー。
         assert!(inside(&root, &format!("{root}/a/missing")).is_err());
     }

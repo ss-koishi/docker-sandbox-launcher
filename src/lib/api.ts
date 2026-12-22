@@ -22,6 +22,10 @@ export const listSandboxes = () => invoke<Sandbox[]>('list_sandboxes');
 
 export const listAgents = () => invoke<string[]>('list_agents');
 
+/** binding を作るため、ターミナルで `sbx create <agent>` を対話的に実行する。連携先の名前を返す。 */
+export const openBindingSetup = (agent: string) =>
+  invoke<string>('open_binding_setup', { agent });
+
 export const listKits = () => invoke<Kit[]>('list_kits');
 
 /** 登録済み secret の名前。kit の required_secrets と突き合わせる。 */

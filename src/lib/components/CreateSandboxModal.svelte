@@ -11,10 +11,9 @@
   } from '$lib/api';
   import { settings } from '$lib/settings.svelte';
   import {
+    hostMountArgs,
     isMixin,
-    isV3,
     kitLabel,
-    V3_DEFAULT_WORKLOAD,
     type Kit,
     type LogLine,
     type McpServer,
@@ -52,6 +51,12 @@
   let running = $state(false);
   let logs = $state<LogLine[]>([]);
   let runError = $state<string | null>(null);
+  /**
+   * 作成はできたが、認証情報が注入されなかった service。
+   * sbx は binding（どの kit に secret を使わせるか）が無いと対話で確認するが、
+   * GUI からの作成は対話できないので「no binding authorizes <service>」と注意だけ出して進む。
+   */
+  let unbound = $state<string[]>([]);
   let logBox = $state<HTMLPreElement | null>(null);
 
   const agent = $derived(agentChoice === CUSTOM ? customRef.trim() : agentChoice);
@@ -65,39 +70,15 @@
   /** 選択中の kit が要求する MCP サーバー。作成時に --static-mcp で渡す。 */
   const staticMcp = $derived([...new Set(chosen.flatMap((k) => k.required_mcp))]);
 
+  /** 選択中の kit の host-mount。ホスト側を指定してあるものは --mount で渡す。 */
+  const hostMounts = $derived(chosen.flatMap((k) => k.host_mounts));
+
   /** 選択中の kit が host-env で渡す環境変数のキー。 */
   const hostEnvKeys = $derived([
     ...new Set(
       mixins.filter((k) => selected.includes(k.path)).flatMap((k) => k.host_env_keys)
     )
   ]);
-
-  /** 選択中の v3 kit と、それ以外（v1/v2）の kit。 */
-  const chosenV3 = $derived(chosen.filter(isV3));
-  const chosenLegacy = $derived(chosen.filter((k) => !isV3(k)));
-
-  /** v3 と v1/v2 の kit は 1 つの sandbox で混ぜられない。 */
-  const mixedSchemas = $derived(chosenV3.length > 0 && chosenLegacy.length > 0);
-
-  /**
-   * v3 の mixin を組み込みのエージェント名と組み合わせようとしている。
-   * 組み込みの名前は v3 の kit ではないので、sbx 側で
-   * 「no kit in the set defines the sandbox itself」と弾かれる。
-   * kit.shortcuts で v3 の kit を割り当てていれば通るので、警告に留める。
-   */
-  const v3NeedsWorkload = $derived(chosenV3.length > 0 && agentChoice !== CUSTOM);
-
-  function useV3Workload() {
-    agentChoice = CUSTOM;
-    customRef = V3_DEFAULT_WORKLOAD;
-  }
-
-  /** 選択中の kit のうち、別のエージェントを要求しているもの。 */
-  const conflicts = $derived(
-    mixins.filter(
-      (k) => selected.includes(k.path) && k.requires_agent && k.requires_agent !== agent
-    )
-  );
 
   onMount(() => void load());
 
@@ -119,6 +100,15 @@
     } catch (e) {
       loadError = errorMessage(e);
     }
+  }
+
+  /** 作成ログから「no binding authorizes <service>」の service を拾う。 */
+  function unboundServices(lines: LogLine[]): string[] {
+    const found = lines.flatMap((l) => {
+      const m = /no binding authorizes (\S+?)\s*(?:—|-|$)/.exec(l.text);
+      return m ? [m[1]] : [];
+    });
+    return [...new Set(found)];
   }
 
   function toggleKit(path: string) {
@@ -145,13 +135,22 @@
 
     try {
       await createSandbox(
-        { agent, name: name.trim(), workspaces, kits: selected, static_mcp: staticMcp },
+        {
+          agent,
+          name: name.trim(),
+          workspaces,
+          kits: selected,
+          static_mcp: staticMcp,
+          mounts: hostMountArgs(chosen)
+        },
         (line) => {
           logs = [...logs, line];
           queueMicrotask(() => logBox?.scrollTo({ top: logBox.scrollHeight }));
         }
       );
-      oncreated();
+      unbound = unboundServices(logs);
+      // 注入されなかった認証情報があれば、閉じずに知らせる。
+      if (unbound.length === 0) oncreated();
     } catch (e) {
       runError = errorMessage(e);
     } finally {
@@ -185,6 +184,7 @@
         />
       {/if}
       <span class="hint">sandbox の土台になる workload です。</span>
+
     </div>
 
     <div class="field">
@@ -224,6 +224,14 @@
       {#each extras as _mount, i (i)}
         <div class="row mount">
           <PathInput bind:value={extras[i].path} disabled={running} />
+          <input
+            type="text"
+            class="target"
+            bind:value={extras[i].target}
+            disabled={running}
+            spellcheck="false"
+            placeholder="マウント先（省略時は同じパス）"
+          />
           <label class="ro">
             <input type="checkbox" bind:checked={extras[i].readonly} disabled={running} />
             読み取り専用
@@ -271,12 +279,6 @@
               />
               <span class="kit-name">{kitLabel(kit)}</span>
               <code class="muted">{kit.id}</code>
-              {#if isV3(kit)}<span class="chip">v3</span>{/if}
-              {#if kit.requires_agent}
-                <span class="chip" class:warning={kit.requires_agent !== agent}>
-                  requires: {kit.requires_agent}
-                </span>
-              {/if}
               {#each kit.host_env_keys as key (key)}
                 <span class="chip accent">{key}</span>
               {/each}
@@ -290,31 +292,13 @@
           {hostEnvKeys.join('、')}
         </span>
       {/if}
+      {#if hostMounts.length > 0}
+        <span class="hint">
+          選択中の kit がホストのディレクトリを共有します（sandbox から書き込めます）:
+          {#each hostMounts as m, i (m.path)}{i > 0 ? '、' : ''}<code>{m.host ?? 'sbx の管理ディレクトリ'}</code> → <code>{m.path}</code>{/each}
+        </span>
+      {/if}
       <SecretSetup kits={chosen} {secrets} mcp={mcpServers} />
-
-      {#if mixedSchemas}
-        <span class="hint warning">
-          v3 の kit（{chosenV3.map(kitLabel).join('、')}）と v1/v2 の kit（{chosenLegacy
-            .map(kitLabel)
-            .join('、')}）は同じ sandbox で組み合わせられません。
-        </span>
-      {/if}
-      {#if v3NeedsWorkload}
-        <span class="hint warning">
-          v3 の kit は v3 の workload と組み合わせる必要があり、組み込みのエージェント名
-          （{agentChoice}）には載せられません（kit.shortcuts で v3 の kit を割り当てている場合を除く）。
-          <button type="button" class="link" onclick={useV3Workload} disabled={running}>
-            {V3_DEFAULT_WORKLOAD} を使う
-          </button>
-        </span>
-      {/if}
-    {#if conflicts.length > 0}
-        <span class="hint warning">
-          選択中の kit が別のエージェントを要求しています（{conflicts
-            .map((k) => `${kitLabel(k)} → ${k.requires_agent}`)
-            .join('、')}）。作成時に sbx 側で弾かれる可能性があります。
-        </span>
-      {/if}
     </div>
   </div>
 
@@ -334,11 +318,22 @@
     <p class="error run-error">{runError}</p>
   {/if}
 
+  {#if unbound.length > 0}
+    <div class="hint warning run-error">
+      sandbox は作成されましたが、{unbound.join('、')} のログイン情報が渡っていないため、エージェントがログインできません。
+      設定画面の「ログイン情報の許可」で許可してから、この sandbox を作り直してください。
+    </div>
+  {/if}
+
   {#snippet footer()}
-    <button type="button" onclick={onclose} disabled={running}>キャンセル</button>
-    <button type="button" class="primary" onclick={submit} disabled={!canSubmit}>
-      {running ? '作成中…' : '作成'}
-    </button>
+    {#if unbound.length > 0}
+      <button type="button" class="primary" onclick={oncreated}>閉じる</button>
+    {:else}
+      <button type="button" onclick={onclose} disabled={running}>キャンセル</button>
+      <button type="button" class="primary" onclick={submit} disabled={!canSubmit}>
+        {running ? '作成中…' : '作成'}
+      </button>
+    {/if}
   {/snippet}
 </Modal>
 
@@ -350,6 +345,10 @@
 
   .mount :global(.row) {
     flex: 1;
+  }
+
+  .mount .target {
+    width: 200px;
   }
 
   .ro {

@@ -37,18 +37,13 @@ pub struct Kit {
     pub name: Option<String>,
     /// spec 内の `displayName`。
     pub display_name: Option<String>,
-    /// spec 内の `schemaVersion`（`"2"` や `"3"`）。v3 の mixin は v3 の
-    /// workload としか組み合わせられず、v1/v2 の kit とも混ぜられない。
-    pub schema_version: Option<String>,
-    /// `workload` か `mixin`。`--kit` に渡せるのは mixin だけ。
+    /// `mixin` など。`--kit` に渡せるのは mixin だけ。
     pub kind: Option<String>,
-    /// `requires.agent`。指定があればそのエージェントとしか組み合わせられない。
-    pub requires_agent: Option<String>,
     /// この kit を使うときにホスト側の sbx へ渡す環境変数のキー。
     /// 値は表示しない（必要なら host-env ファイルを直接見る）。
     pub host_env_keys: Vec<String>,
     /// 作成前に `sbx secret set` が要るもの。
-    /// spec の `credentials[].service` と、サイドカーの `#secret:` の合併。
+    /// descriptor の credential@N の `config.service` と、サイドカーの `#secret:` の合併。
     pub required_secrets: Vec<String>,
     /// サイドカーの `#mcp:`。登録済みの MCP サーバー名で、作成時に
     /// `--static-mcp` として渡す。
@@ -58,12 +53,48 @@ pub struct Kit {
     pub required_files: Vec<String>,
     /// `required_files` のうち、実際には無かったもの。
     pub missing_files: Vec<String>,
+    /// descriptor の host-mount@N が宣言した sandbox 内のパス。
+    pub host_mounts: Vec<KitHostMount>,
     /// secret を用意するためのコマンド（kit ディレクトリの secret-setup）。
     pub secret_setup: Option<String>,
-    /// 見つかった spec ファイルの絶対パス。
+    /// 見つかった descriptor の絶対パス。
     pub spec_file: Option<String>,
-    /// spec の読み取りに失敗した場合の理由。
+    /// 読み取りに失敗した、または v3 ではない場合の理由。あれば作成時に選べない。
     pub error: Option<String>,
+}
+
+/// kit の host-mount@N 1 件。
+#[derive(Debug, Clone, Serialize)]
+pub struct KitHostMount {
+    /// sandbox 内のパス（descriptor の `config.path`）。
+    pub path: String,
+    /// サイドカーの `#mount:` で指定したホストのディレクトリ。
+    /// 無ければ sbx が決めた場所（kit ごとの管理ディレクトリ）になる。
+    pub host: Option<String>,
+}
+
+/// create 時に `--mount HOST:PATH` で渡す、host-mount@N のホスト側の差し替え。
+/// sbx はこれを読み書き可能でしかマウントしない（`:ro` は拒否される）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct HostMountArg {
+    pub host: String,
+    pub path: String,
+}
+
+impl HostMountArg {
+    fn to_arg(&self) -> Result<String, String> {
+        Ok(format!("{}:{}", absolute(&self.host)?, absolute(&self.path)?))
+    }
+}
+
+/// `:` を含まない絶対パスか。`:` はマウント指定の区切り文字なので、黙って意味を変えないよう弾く。
+fn absolute(path: &str) -> Result<&str, String> {
+    let path = path.trim();
+    if path.starts_with('/') && !path.contains(':') {
+        Ok(path)
+    } else {
+        Err(format!("「:」を含まない絶対パスを指定してください: {path}"))
+    }
 }
 
 /// create 時に渡す 1 つのホストディレクトリ。
@@ -72,17 +103,27 @@ pub struct WorkspaceMount {
     pub path: String,
     #[serde(default)]
     pub readonly: bool,
+    /// sandbox 内のマウント先。空ならホストと同じパスになる。
+    /// 追加の workspace だけに付けられる（sbx v0.51 から）。
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 impl WorkspaceMount {
-    /// `sbx create` の位置引数の形 (`/path` または `/path:ro`) にする。
-    pub fn to_arg(&self) -> String {
+    /// `sbx create` の位置引数の形（`/path`、`/path:/target`、末尾に `:ro`）にする。
+    pub fn to_arg(&self) -> Result<String, String> {
         let path = self.path.trim();
-        if self.readonly {
-            format!("{path}:ro")
-        } else {
-            path.to_string()
+        if path.contains(':') {
+            return Err(format!("パスに「:」は使えません: {path}"));
         }
+        let mut arg = path.to_string();
+        if let Some(target) = self.target.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            arg = format!("{arg}:{}", absolute(target)?);
+        }
+        if self.readonly {
+            arg.push_str(":ro");
+        }
+        Ok(arg)
     }
 }
 
@@ -101,6 +142,9 @@ pub struct CreateRequest {
     /// `--static-mcp` に渡す、登録済み MCP サーバー名。
     #[serde(default)]
     pub static_mcp: Vec<String>,
+    /// `--mount` に渡す、kit の host-mount のホスト側。
+    #[serde(default)]
+    pub mounts: Vec<HostMountArg>,
 }
 
 impl CreateRequest {
@@ -121,12 +165,18 @@ impl CreateRequest {
             "--name".to_string(),
             name.to_string(),
         ];
-        args.extend(
-            self.workspaces
-                .iter()
-                .filter(|w| !w.path.trim().is_empty())
-                .map(WorkspaceMount::to_arg),
-        );
+        for (i, mount) in self
+            .workspaces
+            .iter()
+            .filter(|w| !w.path.trim().is_empty())
+            .enumerate()
+        {
+            // sbx はマウント先を追加の workspace にしか認めない。
+            if i == 0 && mount.target.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                return Err("primary workspace にはマウント先を指定できません".into());
+            }
+            args.push(mount.to_arg()?);
+        }
         for kit in self.kits.iter().filter(|k| !k.trim().is_empty()) {
             args.push("--kit".to_string());
             args.push(kit.trim().to_string());
@@ -134,6 +184,10 @@ impl CreateRequest {
         for server in self.static_mcp.iter().filter(|s| !s.trim().is_empty()) {
             args.push("--static-mcp".to_string());
             args.push(server.trim().to_string());
+        }
+        for mount in &self.mounts {
+            args.push("--mount".to_string());
+            args.push(mount.to_arg()?);
         }
         Ok(args)
     }
@@ -241,6 +295,62 @@ pub fn parse_secret_names(value: &serde_json::Value) -> Result<Vec<String>, Stri
         .collect())
 }
 
+/// `sbx settings ls --json` の `kit.shortcuts.<agent>` キーから、選択できるエージェント名を得る。
+/// ビルトインの一覧が CLI 側で増減しても追随する。
+///
+/// sbx v0.51 からビルトインの名前は `docker.io/sbx/<name>:latest`（v3）に解決されるので、
+/// 値（差し替え先）は見ない。
+pub fn parse_agents(value: &serde_json::Value) -> Result<Vec<String>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| format!("sbx settings ls の出力を解釈できません: {value}"))?;
+    let mut agents: Vec<String> = items
+        .iter()
+        .filter_map(|item| item["key"].as_str()?.strip_prefix("kit.shortcuts."))
+        .map(str::to_string)
+        .collect();
+    agents.sort();
+    agents.dedup();
+    Ok(agents)
+}
+
+/// sbx に渡すエージェント名として受け付けるか。引数に使うので絞っておく。
+pub fn validate_agent_name(agent: &str) -> Result<&str, String> {
+    let ok = !agent.is_empty()
+        && agent
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !agent.starts_with('-');
+    if ok {
+        Ok(agent)
+    } else {
+        Err(format!("エージェント名が不正です: {agent}"))
+    }
+}
+
+/// binding を作るためだけに一時的に作る sandbox の名前。
+pub fn binding_setup_sandbox(agent: &str) -> String {
+    format!("sbx-launcher-{agent}-binding")
+}
+
+/// binding を作るために、ターミナルで対話的に実行するスクリプト。
+///
+/// binding（どの kit に secret を使わせるか）は `sbx create` が対話で確認するときにしか
+/// 作れない（フラグが無い）。一時 sandbox を作って確認に答えてもらい、すぐ消す。
+/// 引数は `$1`=sbx のパス、`$2`=一時 sandbox 名、`$3`=エージェント名で渡し、
+/// スクリプト本体に値を埋め込まない。AppleScript 経由でも崩れないよう 1 行にする。
+pub const BINDING_SETUP_SCRIPT: &str = concat!(
+    r#"sbx="$1"; name="$2"; agent="$3"; "#,
+    r#"echo "${agent} が使う認証情報の binding を作成します。"; "#,
+    r#"echo "確認が出たら許可してください。一時 sandbox「${name}」は最後に削除します。"; echo; "#,
+    r#""$sbx" rm --force "$name" >/dev/null 2>&1; "#,
+    r#""$sbx" create "$agent" --name "$name"; status=$?; "#,
+    r#""$sbx" rm --force "$name" >/dev/null 2>&1; echo; "#,
+    r#"if [ "$status" -eq 0 ]; then echo "完了しました。アプリに戻ってください。"; "#,
+    r#"else echo "sbx create が失敗しました（終了コード ${status}）。"; fi; "#,
+    r#"printf "Enter で閉じます"; read _ || true"#,
+);
+
 /// `sbx mcp ls` の 1 要素。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServer {
@@ -280,6 +390,14 @@ mod tests {
         WorkspaceMount {
             path: path.into(),
             readonly,
+            target: None,
+        }
+    }
+
+    fn mount_at(path: &str, target: &str, readonly: bool) -> WorkspaceMount {
+        WorkspaceMount {
+            target: Some(target.into()),
+            ..mount(path, readonly)
         }
     }
 
@@ -293,6 +411,7 @@ mod tests {
             ],
             kits: vec!["/Users/me/.sbx/kits/aws".into()],
             static_mcp: vec!["datadog".into()],
+            mounts: Vec::new(),
         }
     }
 
@@ -313,6 +432,62 @@ mod tests {
                 "datadog",
             ]
         );
+    }
+
+    #[test]
+    fn 追加の_workspace_にマウント先を付けられる() {
+        let req = CreateRequest {
+            workspaces: vec![
+                mount("/Users/me/ws", false),
+                mount_at("/Users/me/data", "/home/agent/data", true),
+                mount_at("/Users/me/other", "  ", false),
+            ],
+            ..request()
+        };
+
+        let args = req.to_args().unwrap();
+        assert!(args.contains(&"/Users/me/data:/home/agent/data:ro".into()));
+        // 空白だけのマウント先は指定なし扱い。
+        assert!(args.contains(&"/Users/me/other".into()));
+    }
+
+    #[test]
+    fn マウント先とパスの不正を弾く() {
+        let with = |workspaces| CreateRequest {
+            workspaces,
+            ..request()
+        };
+        // primary にはマウント先を付けられない。
+        assert!(with(vec![mount_at("/ws", "/x", false)]).to_args().is_err());
+        // 相対パス、区切り文字入り。
+        assert!(with(vec![mount("/ws", false), mount_at("/a", "rel", false)]).to_args().is_err());
+        assert!(with(vec![mount("/ws", false), mount_at("/a", "/x:y", false)]).to_args().is_err());
+        assert!(with(vec![mount("/ws", false), mount("/a:b", false)]).to_args().is_err());
+    }
+
+    #[test]
+    fn kit_の_host_mount_を_mount_で渡す() {
+        let hub = |host: &str, path: &str| HostMountArg {
+            host: host.into(),
+            path: path.into(),
+        };
+        let req = CreateRequest {
+            mounts: vec![hub("/Users/me/.local/state/sbx-aws-hub", "/home/agent/.sbx-aws")],
+            ..request()
+        };
+        let args = req.to_args().unwrap();
+        assert_eq!(
+            args[args.len() - 2..],
+            ["--mount", "/Users/me/.local/state/sbx-aws-hub:/home/agent/.sbx-aws"]
+        );
+
+        for bad in [hub("rel", "/x"), hub("/a", "x"), hub("/a:b", "/x"), hub("/a", "/x:ro")] {
+            let req = CreateRequest {
+                mounts: vec![bad],
+                ..request()
+            };
+            assert!(req.to_args().is_err());
+        }
     }
 
     #[test]
@@ -373,6 +548,37 @@ mod tests {
             merge_env(&[first, second]),
             vec![pair("A", "1"), pair("B", "99"), pair("C", "3")]
         );
+    }
+
+    #[test]
+    fn sbx_settings_ls_から_エージェント名を読む() {
+        let value = serde_json::json!([
+            {"key": "browser.enabled", "value": true},
+            {"key": "kit.shortcuts.codex", "value": ""},
+            {"key": "kit.shortcuts.claude", "value": "docker.io/sbx/claude:latest", "source": "override"},
+            {"key": "kit.shortcuts.shell", "value": "  "},
+        ]);
+        assert_eq!(parse_agents(&value).unwrap(), vec!["claude", "codex", "shell"]);
+    }
+
+    #[test]
+    fn エージェント名を検証する() {
+        assert!(validate_agent_name("claude").is_ok());
+        assert!(validate_agent_name("claude-vertex").is_ok());
+        for bad in ["", "-x", "Claude", "a b", "a.b", "a;b"] {
+            assert!(validate_agent_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn binding_用スクリプトは_1_行で値を埋め込まない() {
+        assert!(!BINDING_SETUP_SCRIPT.contains('\n'));
+        assert!(!BINDING_SETUP_SCRIPT.contains("claude"));
+    }
+
+    #[test]
+    fn sbx_settings_ls_が配列でなければエラーにする() {
+        assert!(parse_agents(&serde_json::json!({"settings": []})).is_err());
     }
 
     /// `sbx secret ls --format json`（v0.50.0）の実出力。配列ではなくオブジェクト。

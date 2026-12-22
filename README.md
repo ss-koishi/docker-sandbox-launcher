@@ -6,10 +6,12 @@ Tauri v2 + SvelteKit で作ってあり、配布物はシステムの WKWebView 
 ## できること
 
 - **サンドボックスの一覧** — `sbx ls` の内容（状態・エージェント・workspace・作成日時）をカード表示
-- **作成** — エージェント、sandbox 名、workspace、kits（mixin）を選んで `sbx create` を実行。進捗は逐次表示される
+- **作成** — エージェント、sandbox 名、workspace、kits（mixin）を選んで `sbx create` を実行。進捗は逐次表示される。
+  kit の `secret-setup` にある `#mount:` は `--mount` として自動で付く
 - **削除** — 確認ダイアログののち `sbx rm --force`
 - **ターミナルで開く** — 一覧から `sbx run --name <名前>` を herdr / Herdr（GUI）/ Ghostty で実行
 - **kits ディレクトリの設定** — kit を置いてあるディレクトリを GUI で指定し、配下の kit を一覧・spec を閲覧
+- **ログイン情報の許可** — エージェントが `sbx secret` を使うための binding を、ターミナルで対話的に設定する
 
 ## インストール
 
@@ -31,21 +33,23 @@ Developer ID 署名・公証は行っていないため、cask の `postflight` 
 
 | 設定 | 既定値 | 用途 |
 | --- | --- | --- |
-| kits ディレクトリ | `~/.sbx/kits` | 直下の「`spec.yml`（v3 は `<ディレクトリ名>.yaml`）を持つサブディレクトリ」を kit として列挙する。シンボリックリンクも可 |
+| kits ディレクトリ | `~/.sbx/kits` | 直下の「v3 の descriptor（`<ディレクトリ名>.yaml`）を持つサブディレクトリ」を kit として列挙する。シンボリックリンクも可 |
 | workspace の作成先 | `~/sbx-workspaces` | 作成画面の「〜を作成して使う」が掘る親ディレクトリ |
 | sbx のパス | （自動検出） | 空なら PATH と Homebrew の標準的な場所から探す |
 | ターミナル連携 | 自動 | 端末ボタンの飛び先。下記参照 |
 
-### kit のスキーマ（v1/v2 と v3）
+### kit は v3 のみ
 
-| | v1/v2 | v3 |
-| --- | --- | --- |
-| spec のファイル名 | `spec.yml` / `spec.yaml` / `kit.yml` / `kit.yaml` | `<ディレクトリ名>.yaml`（`spec.yaml` と書くと sbx は v2 として読む） |
-| 載せられるエージェント | 組み込みのエージェント名（`claude` など） | v3 の workload（例: `docker.io/docker/sbx-kit-claude:latest`） |
+このアプリは sbx v0.57 以降と v3 の kit を前提にしています。sbx v0.51 から組み込みのエージェント名
+（`claude` など）は `docker.io/sbx/<name>:latest` の v3 kit になり、v1/v2 の kit は v3 と組み合わせられず、
+v0.57 で非推奨になりました。
 
-v3 の mixin と v1/v2 の kit は同じ sandbox で組み合わせられません。作成画面は、v3 の kit を選んだのに
-組み込みのエージェント名を選んでいる場合と、v3 と v1/v2 を混ぜている場合に警告を出します。
-v3 の workload は「kit 参照を直接指定」で入力できます（警告の中のボタンで既定値を入れられます）。
+- descriptor は `<ディレクトリ名>.yaml`（`spec.yaml` も可）。`schemaVersion` が `"3"` でない kit は、
+  一覧に「使用不可」として理由付きで出し、作成画面では選べません。
+- **ログイン情報の許可（binding）**：エージェントが `sbx secret` のログイン情報（`anthropic` など）を使うには、
+  最初に一度だけ許可が要ります。許可は sbx の対話でしかできないので、設定画面の「ログイン情報の許可」が
+  ターミナルで一時 sandbox（`sbx-launcher-<agent>-binding`）を作り、確認に答えてもらってから削除します。
+  許可が無いままアプリから作成すると、作成ログに `no binding authorizes <service>` が出るので警告します。
 
 ### kit ごとの host-env
 
@@ -62,7 +66,7 @@ Export ANTHROPIC_VERTEX_PROJECT_ID=<project-id> ... in your shell and re-run.
 
 ```
 ~/.sbx/kits/claude-code/
-├── spec.yml
+├── claude-code.yaml
 └── host-env          ← このアプリが読む
 ```
 
@@ -73,16 +77,13 @@ ANTHROPIC_VERTEX_PROJECT_ID=my-gcp-project
 CLOUD_ML_REGION=global
 ```
 
-**`spec.yml` や `sbxenv.yaml` の `env:` では代用できません。** どちらもサンドボックス側の
+**descriptor や `sbxenv.yaml` の `env:` では代用できません。** どちらもサンドボックス側の
 スコープで、このチェックはホストの sbx プロセスが行うためです
 （[環境ファイルのドキュメント](https://docs.docker.com/ai/sandboxes/configuration/environment-files/)
 にも「環境ファイルの `env` 値はホストコマンドには渡されない」と明記されています）。
 `sbxenv.yaml` に `env:` を書いたうえでホストの変数を消して `sbx env create` すると、
-同じエラーで止まることを確認しています。`spec.yml` に独自キーを足す案も通りません。
-
-```
-error: invalid spec.yaml: field hostEnvironment not found in type spec.specFileV2
-```
+同じエラーで止まることを確認しています。descriptor に独自キーを足す案も、未知のキーとして
+`sbx kit validate` に弾かれるので通りません。
 
 `host-env` は sbx が関知しないただのファイルなので、置いても `sbx kit validate` は通ります。
 
@@ -108,20 +109,23 @@ kit によっては、作成前にホスト側で済ませておく手順があ�
 **確認するだけ**で、代わりに実行はしません。手順とコマンドは kit ディレクトリの
 **`secret-setup`** ファイルに置きます。
 
-確認できる前提条件は 3 種類です。コメント形式のディレクティブで宣言するので、
-ファイルをそのままシェルに貼っても動きます。
+前提条件はコメント形式のディレクティブで宣言するので、ファイルをそのままシェルに貼っても動きます。
+パスは `~` を展開します。
 
-| ディレクティブ | 確認方法 | 例 |
+| ディレクティブ | アプリの扱い | 例 |
 | --- | --- | --- |
-| `#secret: <名前>` | `sbx secret ls` | `#secret: mcp:datadog:pat` |
-| `#mcp: <名前>` | `sbx mcp ls`。作成時に `--static-mcp` で渡す | `#mcp: datadog` |
-| `#file: <パス>` | ホストにそのファイルがあるか（`~` 展開あり） | `#file: ~/.config/gcloud/application_default_credentials.json` |
+| `#secret: <名前>` | `sbx secret ls` で確認 | `#secret: mcp:datadog:pat` |
+| `#mcp: <名前>` | `sbx mcp ls` で確認し、作成時に `--static-mcp` で渡す | `#mcp: datadog` |
+| `#file: <パス>` | ホストにそのファイルがあるか確認 | `#file: ~/.config/gcloud/application_default_credentials.json` |
+| `#mount: <ホスト>:<パス>` | descriptor の `host-mount@1` が宣言したパスに限り、作成時に `--mount` で渡す | `#mount: ~/.local/state/sbx-aws-hub:/home/agent/.sbx-aws` |
 
-`spec.yml` の `credentials[].service` も自動で `#secret:` と同じ扱いになり、重複は除かれます。
+descriptor の `credential@1` の `config.service` は、自動で `#secret:` と同じ扱いになります。
+`#mount:` は、kit がホスト側の場所を決められない（sbx が kit ごとのディレクトリを用意する）ためのものです。
+sbx はこのマウントを読み書き可能でしか作れません。
 
 ```
 ~/.sbx/kits/gcp/
-├── spec.yml        credentials: [{ service: gcp, ... }]
+├── gcp.yaml        capabilities: [{ type: com.docker.sandbox/credential@1, config: { service: gcp } }]
 └── secret-setup    ← 未設定のときにアプリが表示する
 ```
 
@@ -218,14 +222,16 @@ open -na Ghostty.app --args -e {command}
 ### workspace の指定
 
 作成画面では primary workspace を 1 つと、追加のホストディレクトリを複数指定できます。
-追加分は個別に読み取り専用（`:ro`）を切り替えられます。サンドボックス内にはホストと同じ絶対パスでマウントされます。
+追加分は個別に読み取り専用（`:ro`）を切り替えられ、サンドボックス内のマウント先も指定できます
+（`sbx create … /host/dir:/home/agent/dir:ro` の形になる）。マウント先を省略するとホストと同じ絶対パスになります。
+primary にはマウント先を指定できません（sbx の制約）。パスに `:` は使えません。
 
 primary を空にすると bind mount なしのサンドボックスになります。
 
 ### kits
 
-`--kit` に渡せるのは mixin だけなので、`kind: workload` の kit は選択肢に出しません。
-kit の `requires.agent` が選択中のエージェントと食い違う場合は警告を出します（作成自体は試行できます）。
+`--kit` に渡せるのは mixin だけなので、エージェント本体（`kind: workload` / `sandbox`）の kit と、
+読み取りに失敗した kit・v3 でない kit は選択肢に出しません。
 
 ## 開発
 

@@ -82,11 +82,15 @@
     }
   }
 
-  /** `/path:ro` を表示用に分解する。 */
+  /** `/path[:/target][:ro]` を表示用に分解する。 */
   function mount(raw: string) {
-    return raw.endsWith(':ro')
-      ? { path: raw.slice(0, -3), readonly: true }
-      : { path: raw, readonly: false };
+    const readonly = raw.endsWith(':ro');
+    const body = readonly ? raw.slice(0, -3) : raw;
+    // パスに「:」は無い前提（作成時に弾いている）。
+    const at = body.indexOf(':');
+    return at < 0
+      ? { path: body, target: null, readonly }
+      : { path: body.slice(0, at), target: body.slice(at + 1), readonly };
   }
 
   function formatDate(value: string | null) {
@@ -165,7 +169,8 @@
                 {#each sb.workspaces as raw (raw)}
                   {@const m = mount(raw)}
                   <li>
-                    <code>{m.path}</code>
+                    <code>{m.path}</code>{#if m.target}
+                      → <code>{m.target}</code>{/if}
                     {#if m.readonly}<span class="chip">ro</span>{/if}
                   </li>
                 {:else}

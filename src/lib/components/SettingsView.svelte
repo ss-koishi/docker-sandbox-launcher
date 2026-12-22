@@ -1,6 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { detectSbx, detectTerminal, errorMessage } from '$lib/api';
+  import {
+    detectSbx,
+    detectTerminal,
+    errorMessage,
+    listAgents,
+    openBindingSetup
+  } from '$lib/api';
   import { settings } from '$lib/settings.svelte';
   import {
     TERMINAL_LABELS,
@@ -44,6 +50,38 @@
 
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
+  /* ---------- ログイン情報の許可（binding） ---------- */
+
+  let agents = $state<string[]>([]);
+  let bindingAgent = $state('claude');
+  let bindingError = $state<string | null>(null);
+  let bindingBusy = $state(false);
+  /** ターミナルを開いた先（表示用）。 */
+  let bindingOpened = $state<string | null>(null);
+
+  async function loadAgents() {
+    try {
+      agents = await listAgents();
+      if (!agents.includes(bindingAgent) && agents.length > 0) bindingAgent = agents[0];
+    } catch (e) {
+      bindingError = errorMessage(e);
+    }
+  }
+
+  async function startBindingSetup() {
+    bindingBusy = true;
+    bindingOpened = null;
+    try {
+      const target = await openBindingSetup(bindingAgent);
+      bindingOpened = TERMINAL_LABELS[target as keyof typeof TERMINAL_LABELS] ?? target;
+      bindingError = null;
+    } catch (e) {
+      bindingError = errorMessage(e);
+    } finally {
+      bindingBusy = false;
+    }
+  }
+
   const dirty = $derived(
     (Object.keys(draft) as (keyof AppSettings)[]).some(
       (key) => draft[key] !== settings.current[key]
@@ -52,6 +90,7 @@
 
   onMount(() => {
     void probe();
+    void loadAgents();
     return () => clearTimeout(noticeTimer);
   });
 
@@ -105,7 +144,7 @@
       <span class="label">kits ディレクトリ</span>
       <PathInput bind:value={draft.kits_dir} title="kits ディレクトリを選択" />
       <span class="hint">
-        直下のサブディレクトリのうち spec.yml（v3 は &lt;ディレクトリ名&gt;.yaml）を持つものを
+        直下のサブディレクトリのうち &lt;ディレクトリ名&gt;.yaml（v3 の descriptor）を持つものを
         kit として扱い、sandbox 作成時の選択肢に出します。シンボリックリンクでも構いません。
       </span>
     </div>
@@ -225,6 +264,35 @@
   </div>
 </section>
 
+<!-- sbx 側の状態を変える操作なので、保存ボタンの対象（アプリの設定）とは分ける。 -->
+<section class="surface card binding">
+  <div class="section">
+    <h2 class="section-title">ログイン情報の許可</h2>
+    <div class="field">
+      <span class="hint">
+        エージェントが <code>sbx secret</code> のログイン情報（anthropic など）を使うには、最初に一度だけ許可が要ります。
+        許可しないと sandbox の中でログインできません。ターミナルが開くので、sbx の確認で許可してください。
+      </span>
+      <div class="row actions">
+        <select bind:value={bindingAgent} disabled={bindingBusy}>
+          {#each agents as a (a)}
+            <option value={a}>{a}</option>
+          {/each}
+        </select>
+        <button type="button" onclick={startBindingSetup} disabled={bindingBusy || agents.length === 0}>
+          ターミナルで許可する
+        </button>
+      </div>
+      {#if bindingOpened}
+        <span class="hint">{bindingOpened} で開きました。</span>
+      {/if}
+      {#if bindingError}
+        <p class="error">{bindingError}</p>
+      {/if}
+    </div>
+  </div>
+</section>
+
 <!-- 保存は設定そのものではなく、設定に対する操作。カードの外に出す。 -->
 <div class="footer">
   {#if error}
@@ -260,6 +328,10 @@
   .card {
     padding: 24px 26px;
     max-width: 660px;
+  }
+
+  .binding {
+    margin-top: var(--space-gap);
   }
 
   .hint.danger {
