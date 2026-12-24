@@ -21,7 +21,8 @@ jobs:
   build:
     # macos-14 イメージは GitHub 側で廃止され
     # "The configuration 'macos-14-arm64-us-default' is not supported" で起動できない。
-    runs-on: macos-15
+    # macos-15 は hosted runner が起動せず、何日もキューに残ることがあったので macos-latest にする。
+    runs-on: macos-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
